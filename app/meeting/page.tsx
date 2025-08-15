@@ -1,45 +1,82 @@
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Mic, MicOff, Video, VideoOff, Phone, PhoneOff, Settings, Users, MessageSquare, Share, MoreHorizontal, Monitor, Volume2, VolumeX, Maximize, Minimize, SwordIcon as Record, Hand } from 'lucide-react';
+import {
+  Mic, MicOff, Video, VideoOff, Phone, PhoneOff, Settings, Users,
+  MessageSquare, Share, MoreHorizontal, Maximize, Minimize,
+  SwordIcon as Record, Volume2
+} from 'lucide-react';
+import { useAgentChatLogic } from '@/lib/useAgentchat';
 
 const MeetingPage = () => {
+  const {
+    isRecording,          // STT mic on/off from your agent logic
+    persona,
+    startRecording,       // start STT
+    stopRecording,        // stop STT
+  } = useAgentChatLogic();
+
+  // Core meeting states
   const [meetingStarted, setMeetingStarted] = useState(false);
-  const [voiceLevel, setVoiceLevel] = useState(0);
   const [isConnected, setIsConnected] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
   const [isVideoOn, setIsVideoOn] = useState(true);
-  const [isRecording, setIsRecording] = useState(false);
   const [participants] = useState(2); // User + AI
   const [showChat, setShowChat] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [aiSpeaking, setAiSpeaking] = useState(false);
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  // AI Avatar images pool
+  // AI speaking simulation (you can replace with real server data)
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [aiSpeaking, setAiSpeaking] = useState(false);
+
+  // User speaking detection
+  const [userVoiceLevel, setUserVoiceLevel] = useState(0);
+  const [userSpeaking, setUserSpeaking] = useState(false);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  // Separate UI state for red "Recording" badge/button (doesn't clash with STT mic)
+  const [isRecordingUI, setIsRecordingUI] = useState(false);
+
+  // Avatars
   const aiAvatars = [
-    'https://images.pexels.com/photos/8386440/pexels-photo-8386440.jpeg?auto=compress&cs=tinysrgb&w=400&h=400&fit=crop',
-    'https://images.pexels.com/photos/8566473/pexels-photo-8566473.jpeg?auto=compress&cs=tinysrgb&w=400&h=400&fit=crop',
-    'https://images.pexels.com/photos/5011647/pexels-photo-5011647.jpeg?auto=compress&cs=tinysrgb&w=400&h=400&fit=crop',
-    'https://images.pexels.com/photos/8386434/pexels-photo-8386434.jpeg?auto=compress&cs=tinysrgb&w=400&h=400&fit=crop',
-    'https://images.pexels.com/photos/8386422/pexels-photo-8386422.jpeg?auto=compress&cs=tinysrgb&w=400&h=400&fit=crop',
+    'ai-avatar-1.jpg',
+    'ai-avatar-2.jpg',
+    'ai-avatar-3.jpg',
+    'ai-avatar-4.jpg',
+    'ai-avatar-5.jpg',
+    'ai-avatar-6.jpg',
+    'ai-avatar-7.jpg',
+    'ai-avatar-8.jpg',
+    'ai-avatar-9.jpg',
+    'ai-avatar-10.jpg',
   ];
 
-  const [selectedAvatar] = useState(() => 
-    aiAvatars[Math.floor(Math.random() * aiAvatars.length)]
-  );
+  type Persona = { name: string; gender: string } | null;
 
-  // Connect video stream to video element
+  function getAvatarForPersona(persona: Persona | null) {
+    if (!persona) {
+      return aiAvatars[Math.floor(Math.random() * aiAvatars.length)];
+    }
+    if (persona.gender.toLowerCase() === 'female') {
+      return aiAvatars[Math.floor(Math.random() * 5)];
+    }
+    return aiAvatars[5 + Math.floor(Math.random() * 5)];
+  }
+
+  const [selectedAvatar] = useState(() => getAvatarForPersona(persona));
+
+  // Hook camera stream to <video>
   useEffect(() => {
     if (videoRef.current && cameraStream) {
       videoRef.current.srcObject = cameraStream;
     }
   }, [cameraStream]);
 
-  // Simulate WebSocket connection for voice level updates
+  // Simulate AI voice level (keep your style)
   useEffect(() => {
     if (!meetingStarted) return;
 
@@ -60,15 +97,86 @@ const MeetingPage = () => {
     };
   }, [meetingStarted]);
 
-  const toggleMute = () => {
-    if (cameraStream) {
-      const audioTrack = cameraStream.getAudioTracks()[0];
-      if (audioTrack) {
-        audioTrack.enabled = !audioTrack.enabled;
-      }
+  // Shared speaking halo component
+  const SpeakingHalo = ({ speaking, level }: { speaking: boolean; level: number }) => (
+    <AnimatePresence>
+      {speaking && (
+        <motion.div
+          className="absolute inset-0 z-10 pointer-events-none"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+        >
+          <div
+            className="absolute inset-0 rounded-xl"
+            style={{
+              boxShadow: `inset 0 0 0 4px rgba(34, 197, 94, ${0.3 + level * 0.7})`,
+              background: `radial-gradient(circle at center, rgba(34, 197, 94, ${level * 0.1}) 0%, transparent 70%)`,
+            }}
+          />
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+
+  // Start meeting: get user media + start mic level detection
+  const startMeeting = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      setCameraStream(stream);
+      setMeetingStarted(true);
+      setCameraError(null);
+
+      // Mic level detection for USER
+      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
+      audioCtxRef.current = audioContext;
+      const source = audioContext.createMediaStreamSource(stream);
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+
+      const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+      const detect = () => {
+        analyser.getByteTimeDomainData(dataArray);
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i++) {
+          sum += Math.abs(dataArray[i] - 128);
+        }
+        const avg = sum / dataArray.length / 128; // normalize 0–1
+        setUserVoiceLevel(avg);
+        setUserSpeaking(avg > 0.05); // tweak threshold as you like
+        rafRef.current = requestAnimationFrame(detect);
+      };
+
+      detect();
+    } catch (error) {
+      console.error('Error accessing camera/microphone:', error);
+      setCameraError('Unable to access camera or microphone. Please check your permissions.');
+      setMeetingStarted(true);
     }
-    setIsMuted(!isMuted);
   };
+
+  const endCall = () => {
+    // Stop media tracks
+    if (cameraStream) {
+      cameraStream.getTracks().forEach(track => track.stop());
+      setCameraStream(null);
+    }
+    // Stop RAF + close audio ctx
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setMeetingStarted(false);
+    setCameraError(null);
+    setIsRecordingUI(false);
+  };
+
   const toggleVideo = () => {
     if (cameraStream) {
       const videoTrack = cameraStream.getVideoTracks()[0];
@@ -76,43 +184,12 @@ const MeetingPage = () => {
         videoTrack.enabled = !videoTrack.enabled;
       }
     }
-    setIsVideoOn(!isVideoOn);
-  };
-  const toggleRecording = () => setIsRecording(!isRecording);
-  const toggleChat = () => setShowChat(!showChat);
-  const toggleFullscreen = () => setIsFullscreen(!isFullscreen);
-
-  const startMeeting = async () => {
-    try {
-      // Request camera and microphone access
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
-        audio: true
-      });
-      
-      setCameraStream(stream);
-      setMeetingStarted(true);
-      setCameraError(null);
-    } catch (error) {
-      console.error('Error accessing camera/microphone:', error);
-      setCameraError('Unable to access camera or microphone. Please check your permissions.');
-      // Still start the meeting but without camera
-      setMeetingStarted(true);
-    }
+    setIsVideoOn(v => !v);
   };
 
-  const endCall = () => {
-    // Stop all tracks from the camera stream
-    if (cameraStream) {
-      cameraStream.getTracks().forEach(track => track.stop());
-      setCameraStream(null);
-    }
-    
-    // In a real app, this would end the call and redirect
-    console.log('Ending call...');
-    setMeetingStarted(false);
-    setCameraError(null);
-  };
+  const toggleChat = () => setShowChat(s => !s);
+  const toggleFullscreen = () => setIsFullscreen(f => !f);
+  const toggleRecordingUI = () => setIsRecordingUI(r => !r);
 
   return (
     <div className="h-screen bg-gray-900 flex flex-col overflow-hidden">
@@ -139,7 +216,7 @@ const MeetingPage = () => {
                 Connect with our AI assistant for intelligent PCB design discussions and real-time collaboration.
               </p>
             </div>
-            
+
             <motion.button
               onClick={startMeeting}
               className="px-8 py-4 bg-gradient-to-r from-blue-500 to-purple-600 text-white rounded-xl font-semibold text-lg hover:from-blue-600 hover:to-purple-700 transition-all duration-300 shadow-lg hover:shadow-xl"
@@ -151,7 +228,7 @@ const MeetingPage = () => {
                 <span>Start Meeting</span>
               </div>
             </motion.button>
-            
+
             <div className="mt-8 text-gray-400 text-sm">
               <p>Your camera and microphone will be requested when you join</p>
             </div>
@@ -165,7 +242,7 @@ const MeetingPage = () => {
             <div className="flex items-center space-x-4">
               <h1 className="text-white font-semibold">AI Assistant Meeting</h1>
               <div className="flex items-center space-x-2">
-                {isRecording && (
+                {isRecordingUI && (
                   <motion.div
                     className="flex items-center space-x-2 px-3 py-1 bg-red-600 rounded-full text-white text-sm"
                     animate={{ opacity: [1, 0.5, 1] }}
@@ -200,40 +277,20 @@ const MeetingPage = () => {
             {/* Video Grid */}
             <div className={`flex-1 p-4 ${showChat ? 'pr-0' : ''}`}>
               <div className="h-full grid grid-cols-1 lg:grid-cols-2 gap-4">
-                
-                {/* AI Assistant Video */}
+                {/* AI Assistant Tile */}
                 <motion.div
                   className="relative bg-gray-800 rounded-xl overflow-hidden group"
                   whileHover={{ scale: 1.02 }}
                   transition={{ duration: 0.2 }}
                 >
-                  {/* Speaking Indicator Halo */}
-                  <AnimatePresence>
-                    {aiSpeaking && (
-                      <motion.div
-                        className="absolute inset-0 z-10 pointer-events-none"
-                        initial={{ opacity: 0 }}
-                        animate={{ opacity: 1 }}
-                        exit={{ opacity: 0 }}
-                      >
-                        <div
-                          className="absolute inset-0 rounded-xl"
-                          style={{
-                            boxShadow: `inset 0 0 0 4px rgba(34, 197, 94, ${0.3 + voiceLevel * 0.7})`,
-                            background: `radial-gradient(circle at center, rgba(34, 197, 94, ${voiceLevel * 0.1}) 0%, transparent 70%)`,
-                          }}
-                        />
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
+                  {/* Speaking Halo */}
+                  <SpeakingHalo speaking={aiSpeaking} level={voiceLevel} />
 
                   {/* AI Avatar */}
                   <div className="relative h-full flex items-center justify-center bg-gradient-to-br from-gray-700 to-gray-800">
                     <motion.div
                       className="relative"
-                      animate={{
-                        scale: aiSpeaking ? 1 + voiceLevel * 0.05 : 1,
-                      }}
+                      animate={{ scale: aiSpeaking ? 1 + voiceLevel * 0.05 : 1 }}
                       transition={{ duration: 0.1 }}
                     >
                       <img
@@ -242,8 +299,7 @@ const MeetingPage = () => {
                         className="w-32 h-32 md:w-48 md:h-48 rounded-full object-cover border-4 border-gray-600"
                         loading="lazy"
                       />
-                      
-                      {/* Voice Level Indicator */}
+                      {/* Voice Level Bars */}
                       {aiSpeaking && (
                         <motion.div
                           className="absolute -bottom-2 left-1/2 transform -translate-x-1/2"
@@ -256,14 +312,8 @@ const MeetingPage = () => {
                               <motion.div
                                 key={i}
                                 className="w-1 bg-green-400 rounded-full"
-                                animate={{
-                                  height: voiceLevel > (i * 0.2) ? [4, 16, 4] : 4,
-                                }}
-                                transition={{
-                                  duration: 0.5,
-                                  repeat: Infinity,
-                                  delay: i * 0.1,
-                                }}
+                                animate={{ height: voiceLevel > i * 0.2 ? [4, 16, 4] : 4 }}
+                                transition={{ duration: 0.5, repeat: Infinity, delay: i * 0.1 }}
                               />
                             ))}
                           </div>
@@ -289,13 +339,16 @@ const MeetingPage = () => {
                   </div>
                 </motion.div>
 
-                {/* User Video (You) */}
+                {/* User Tile */}
                 <motion.div
                   className="relative bg-gray-800 rounded-xl overflow-hidden group"
                   whileHover={{ scale: 1.02 }}
                   transition={{ duration: 0.2 }}
                 >
-                  {/* Camera Error State */}
+                  {/* Speaking Halo for User */}
+                  <SpeakingHalo speaking={userSpeaking} level={userVoiceLevel} />
+
+                  {/* Camera Error */}
                   {cameraError && (
                     <div className="h-full flex items-center justify-center bg-gradient-to-br from-gray-700 to-gray-800">
                       <div className="text-center">
@@ -307,19 +360,21 @@ const MeetingPage = () => {
                       </div>
                     </div>
                   )}
-                  
-                  {/* Video Off State */}
+
+                  {/* Video Off */}
                   {!cameraError && !isVideoOn && (
                     <div className="h-full flex items-center justify-center bg-gradient-to-br from-gray-700 to-gray-800">
-                      <div className="text-center">
-                        <div className="w-32 h-32 md:w-48 md:h-48 bg-gray-600 rounded-full flex items-center justify-center mb-4 mx-auto">
-                          <span className="text-4xl md:text-6xl font-bold text-gray-300">You</span>
-                        </div>
-                        <p className="text-gray-400">Camera is off</p>
-                      </div>
+                      <motion.div
+                        className="w-32 h-32 md:w-48 md:h-48 bg-gray-600 rounded-full flex items-center justify-center mb-4 mx-auto"
+                        animate={{ scale: userSpeaking ? 1 + userVoiceLevel * 0.05 : 1 }}
+                        transition={{ duration: 0.1 }}
+                      >
+                        <span className="text-4xl md:text-6xl font-bold text-gray-300">You</span>
+                      </motion.div>
+                      <p className="sr-only">Camera is off</p>
                     </div>
                   )}
-                  
+
                   {/* Live Camera Feed */}
                   {!cameraError && isVideoOn && cameraStream && (
                     <div className="h-full relative">
@@ -333,16 +388,18 @@ const MeetingPage = () => {
                       <div className="absolute inset-0 bg-gradient-to-t from-black/20 to-transparent" />
                     </div>
                   )}
-                  
-                  {/* Fallback when no camera stream */}
+
+                  {/* Fallback while connecting camera */}
                   {!cameraError && isVideoOn && !cameraStream && (
                     <div className="h-full flex items-center justify-center bg-gradient-to-br from-blue-900/20 to-purple-900/20">
-                      <div className="text-center">
-                        <div className="w-32 h-32 md:w-48 md:h-48 bg-gradient-to-br from-blue-500 to-purple-600 rounded-full flex items-center justify-center mb-4 mx-auto">
-                          <span className="text-4xl md:text-6xl font-bold text-white">You</span>
-                        </div>
-                        <p className="text-gray-400">Connecting camera...</p>
-                      </div>
+                      <motion.div
+                        className="w-32 h-32 md:w-48 md:h-48 bg-gradient-to-br from-blue-500 to-purple-600 rounded-full flex items-center justify-center mb-4 mx-auto"
+                        animate={{ scale: userSpeaking ? 1 + userVoiceLevel * 0.05 : 1 }}
+                        transition={{ duration: 0.1 }}
+                      >
+                        <span className="text-4xl md:text-6xl font-bold text-white">You</span>
+                      </motion.div>
+                      <p className="text-gray-400">Connecting camera...</p>
                     </div>
                   )}
 
@@ -351,7 +408,7 @@ const MeetingPage = () => {
                     <div className="flex items-center space-x-2">
                       <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-400' : 'bg-red-400'}`}></div>
                       <span className="text-white text-sm font-medium">You</span>
-                      {isMuted ? <MicOff className="w-3 h-3 text-red-400" /> : <Mic className="w-3 h-3 text-green-400" />}
+                      {!isRecording ? <MicOff className="w-3 h-3 text-red-400" /> : <Mic className="w-3 h-3 text-green-400" />}
                     </div>
                   </div>
 
@@ -378,15 +435,10 @@ const MeetingPage = () => {
                   <div className="p-4 border-b border-gray-700">
                     <div className="flex items-center justify-between">
                       <h3 className="text-white font-semibold">Chat</h3>
-                      <button
-                        onClick={toggleChat}
-                        className="text-gray-400 hover:text-white"
-                      >
-                        ×
-                      </button>
+                      <button onClick={toggleChat} className="text-gray-400 hover:text-white">×</button>
                     </div>
                   </div>
-                  
+
                   <div className="flex-1 p-4 overflow-y-auto">
                     <div className="space-y-4">
                       <div className="bg-gray-700 rounded-lg p-3">
@@ -395,7 +447,7 @@ const MeetingPage = () => {
                       </div>
                     </div>
                   </div>
-                  
+
                   <div className="p-4 border-t border-gray-700">
                     <div className="flex space-x-2">
                       <input
@@ -416,34 +468,30 @@ const MeetingPage = () => {
           {/* Bottom Controls */}
           <div className="px-6 py-4 bg-gray-800 border-t border-gray-700">
             <div className="flex items-center justify-between">
-              {/* Left Controls */}
-              <div className="flex items-center space-x-2">
-                <div className="text-sm text-gray-400">
-                  {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                </div>
+              {/* Left */}
+              <div className="text-sm text-gray-400">
+                {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
               </div>
 
               {/* Center Controls */}
               <div className="flex items-center space-x-4">
+                {/* Mic (real STT) */}
                 <motion.button
-                  onClick={toggleMute}
+                  onClick={() => (isRecording ? stopRecording() : startRecording())}
                   className={`p-3 rounded-full transition-colors ${
-                    isMuted 
-                      ? 'bg-red-600 hover:bg-red-700 text-white' 
-                      : 'bg-gray-700 hover:bg-gray-600 text-white'
+                    !isRecording ? 'bg-red-600 hover:bg-red-700 text-white' : 'bg-gray-700 hover:bg-gray-600 text-white'
                   }`}
                   whileHover={{ scale: 1.05 }}
                   whileTap={{ scale: 0.95 }}
                 >
-                  {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                  {!isRecording ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
                 </motion.button>
 
+                {/* Video toggle */}
                 <motion.button
                   onClick={toggleVideo}
                   className={`p-3 rounded-full transition-colors ${
-                    !isVideoOn 
-                      ? 'bg-red-600 hover:bg-red-700 text-white' 
-                      : 'bg-gray-700 hover:bg-gray-600 text-white'
+                    !isVideoOn ? 'bg-red-600 hover:bg-red-700 text-white' : 'bg-gray-700 hover:bg-gray-600 text-white'
                   }`}
                   whileHover={{ scale: 1.05 }}
                   whileTap={{ scale: 0.95 }}
@@ -451,6 +499,7 @@ const MeetingPage = () => {
                   {isVideoOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
                 </motion.button>
 
+                {/* Share (placeholder) */}
                 <motion.button
                   className="p-3 bg-gray-700 hover:bg-gray-600 text-white rounded-full transition-colors"
                   whileHover={{ scale: 1.05 }}
@@ -459,12 +508,11 @@ const MeetingPage = () => {
                   <Share className="w-5 h-5" />
                 </motion.button>
 
+                {/* UI Recording badge toggle (separate from STT) */}
                 <motion.button
-                  onClick={toggleRecording}
+                  onClick={toggleRecordingUI}
                   className={`p-3 rounded-full transition-colors ${
-                    isRecording 
-                      ? 'bg-red-600 hover:bg-red-700 text-white' 
-                      : 'bg-gray-700 hover:bg-gray-600 text-white'
+                    isRecordingUI ? 'bg-red-600 hover:bg-red-700 text-white' : 'bg-gray-700 hover:bg-gray-600 text-white'
                   }`}
                   whileHover={{ scale: 1.05 }}
                   whileTap={{ scale: 0.95 }}
@@ -472,12 +520,11 @@ const MeetingPage = () => {
                   <Record className="w-5 h-5" />
                 </motion.button>
 
+                {/* Chat toggle */}
                 <motion.button
                   onClick={toggleChat}
                   className={`p-3 rounded-full transition-colors ${
-                    showChat 
-                      ? 'bg-blue-600 hover:bg-blue-700 text-white' 
-                      : 'bg-gray-700 hover:bg-gray-600 text-white'
+                    showChat ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-gray-700 hover:bg-gray-600 text-white'
                   }`}
                   whileHover={{ scale: 1.05 }}
                   whileTap={{ scale: 0.95 }}
@@ -485,6 +532,7 @@ const MeetingPage = () => {
                   <MessageSquare className="w-5 h-5" />
                 </motion.button>
 
+                {/* End call */}
                 <motion.button
                   onClick={endCall}
                   className="p-3 bg-red-600 hover:bg-red-700 text-white rounded-full transition-colors"
@@ -495,11 +543,9 @@ const MeetingPage = () => {
                 </motion.button>
               </div>
 
-              {/* Right Controls */}
-              <div className="flex items-center space-x-2">
-                <div className="text-sm text-gray-400">
-                  {isConnected ? 'Connected' : 'Connecting...'}
-                </div>
+              {/* Right */}
+              <div className="text-sm text-gray-400">
+                {isConnected ? 'Connected' : 'Connecting...'}
               </div>
             </div>
           </div>
